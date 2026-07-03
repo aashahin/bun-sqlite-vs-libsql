@@ -1,0 +1,16 @@
+{
+  "name": "bun-sqlite-vs-libsql",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.17.4",
+    "mitata": "^1.0.34"
+  }
+}
