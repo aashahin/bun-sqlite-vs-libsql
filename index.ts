@@ -1,25 +1,31 @@
 /**
- * Benchmark: bun:sqlite vs @libsql/client (local file) — under Bun
+ * Benchmark: bun:sqlite vs @libsql/client vs @tursodatabase/database — under Bun
  *
  * Setup:
- *   bun add @libsql/client mitata
- *   bun run bench-sqlite-vs-libsql.ts
+ *   bun add @libsql/client @tursodatabase/database mitata
+ *   bun run index.ts
  *
- * يقيس الأنماط التي تهم نظامًا ماليًا فعليًا:
- *   1. Point reads (SELECT by PK)         — أكثر استعلام تكرارًا
- *   2. Nested EXISTS (money-path pattern) — الاستعلام الذي أسقط SQLite 3.53.0
- *   3. Conditional write (UPDATE gated by EXISTS) — حجز مخزون
+ * Engines:
+ *   - bun:sqlite          — Bun's built-in SQLite (C SQLite)
+ *   - @libsql/client      — libSQL local file (fork of SQLite, C)
+ *   - @tursodatabase/database — Turso/Limbo embedded engine (Rust rewrite)
+ *
+ * Patterns that matter for a real financial system:
+ *   1. Point reads (SELECT by PK)         — most frequent query
+ *   2. Nested EXISTS (money-path pattern) — the query shape that broke SQLite 3.53.0
+ *   3. Conditional write (UPDATE gated by EXISTS) — inventory reservation
  *   4. Transaction throughput (batch inserts)
  */
 
 import { Database } from "bun:sqlite";
 import { createClient } from "@libsql/client";
+import { connect } from "@tursodatabase/database";
 import { run, bench, group } from "mitata";
 import { unlinkSync, existsSync } from "node:fs";
 
 const ROWS = 50_000;
 
-// ---------- Schema + Seed (same data for both engines) ----------
+// ---------- Schema + Seed (same data for all engines) ----------
 const SCHEMA = `
   CREATE TABLE products (
     id INTEGER PRIMARY KEY,
@@ -70,6 +76,20 @@ async function seedLibsql(client: ReturnType<typeof createClient>) {
   await client.batch(stmts, "write");
 }
 
+async function seedTurso(db: Awaited<ReturnType<typeof connect>>) {
+  // WAL is the default journal mode in Turso; still set explicitly for parity
+  await db.exec("PRAGMA journal_mode = WAL");
+  await db.exec(SCHEMA);
+  const stmts: { sql: string; args: (string | number)[] }[] = [];
+  for (let i = 1; i <= ROWS; i++) {
+    stmts.push({ sql: "INSERT INTO products (id, sku, price, stock) VALUES (?, ?, ?, ?)", args: [i, `SKU-${i}`, 1000 + (i % 500), 100] });
+    if (i % 3 === 0) stmts.push({ sql: "INSERT INTO discounts (product_id, active, pct) VALUES (?, ?, ?)", args: [i, i % 2, 10] });
+    if (i % 5 === 0) stmts.push({ sql: "INSERT INTO reservations (product_id, qty, status) VALUES (?, ?, ?)", args: [i, 2, i % 2 === 0 ? "held" : "released"] });
+  }
+  // Atomic batch — same shape as libSQL seed
+  await db.batch(stmts, "write");
+}
+
 // ---------- The queries under test ----------
 
 // (2) Money-path: nested/correlated EXISTS — the exact shape that broke 3.53.0
@@ -101,8 +121,8 @@ const COND_UPDATE = `
     )
 `;
 
-// ---------- Setup both engines ----------
-for (const f of ["bench-bun.db", "bench-libsql.db"])
+// ---------- Setup all engines ----------
+for (const f of ["bench-bun.db", "bench-libsql.db", "bench-turso.db"])
   for (const ext of ["", "-wal", "-shm"])
     if (existsSync(f + ext)) unlinkSync(f + ext);
 
@@ -112,16 +132,37 @@ seedBun(bunDb);
 const libsql = createClient({ url: "file:bench-libsql.db" });
 await seedLibsql(libsql);
 
-// Print engine versions — سجّلها في تقريرك
+const turso = await connect("bench-turso.db");
+await seedTurso(turso);
+
+// Print engine versions — record these in your report
 const bunVer = bunDb.query("SELECT sqlite_version() v").get() as { v: string };
 const libVer = await libsql.execute("SELECT sqlite_version() v");
-console.log(`bun:sqlite  → SQLite ${bunVer.v}`);
-console.log(`libSQL      → SQLite ${libVer.rows[0].v}\n`);
+let tursoVer = "unknown";
+try {
+  const row = await turso.get("SELECT sqlite_version() AS v");
+  tursoVer = String(row?.v ?? "unknown");
+} catch {
+  try {
+    // Turso may expose its own version pragma/function
+    const rows = await turso.pragma("user_version", {});
+    tursoVer = `pragma ok (${JSON.stringify(rows)})`;
+  } catch {
+    tursoVer = "n/a (Rust Limbo — not stock SQLite)";
+  }
+}
+console.log(`bun:sqlite              → SQLite ${bunVer.v}`);
+console.log(`libSQL (@libsql/client) → SQLite ${libVer.rows[0].v}`);
+console.log(`Turso (@tursodatabase)  → ${tursoVer}\n`);
 
-// Prepared statements (bun) — هكذا تستخدمها في الإنتاج فعلًا
+// Prepared statements — as you would use them in production
 const bunPoint = bunDb.prepare("SELECT * FROM products WHERE id = ?");
 const bunExists = bunDb.prepare(EXISTS_QUERY);
 const bunCond = bunDb.prepare(COND_UPDATE);
+
+const tursoPoint = await turso.prepare("SELECT * FROM products WHERE id = ?");
+const tursoExists = await turso.prepare(EXISTS_QUERY);
+const tursoCond = await turso.prepare(COND_UPDATE);
 
 let i = 0;
 const nextId = () => (i = (i % ROWS) + 1);
@@ -132,6 +173,9 @@ group("1. point read (SELECT by PK)", () => {
   bench("libSQL local", async () => {
     await libsql.execute({ sql: "SELECT * FROM products WHERE id = ?", args: [nextId()] });
   });
+  bench("Turso (Rust)", async () => {
+    await tursoPoint.get(nextId());
+  });
 });
 
 group("2. nested EXISTS (money-path)", () => {
@@ -139,12 +183,18 @@ group("2. nested EXISTS (money-path)", () => {
   bench("libSQL local", async () => {
     await libsql.execute(EXISTS_QUERY);
   });
+  bench("Turso (Rust)", async () => {
+    await tursoExists.all();
+  });
 });
 
 group("3. conditional write (EXISTS-gated UPDATE)", () => {
   bench("bun:sqlite", () => bunCond.run(nextId()));
   bench("libSQL local", async () => {
     await libsql.execute({ sql: COND_UPDATE, args: [nextId()] });
+  });
+  bench("Turso (Rust)", async () => {
+    await tursoCond.run(nextId());
   });
 });
 
@@ -163,16 +213,31 @@ group("4. transaction: 100 inserts", () => {
       "write",
     );
   });
+  bench("Turso (Rust)", async () => {
+    await turso.batch(
+      Array.from({ length: 100 }, () => ({
+        sql: "INSERT INTO reservations (product_id, qty, status) VALUES (?, 1, 'held')",
+        args: [nextId()],
+      })),
+      "write",
+    );
+  });
 });
 
 await run();
 
-// ---------- Correctness check (bonus): does the engine return rows? ----------
-// على 3.53.0 المعطوبة قد يرجع هذا صفر صفوف خطأً. على محرك سليم يجب أن يرجع نتائج.
+// ---------- Correctness check: do all engines return the same rows? ----------
+// On broken SQLite 3.53.0 this can return 0 rows incorrectly. A healthy engine returns results.
 const bunRows = bunExists.all().length;
 const libRows = (await libsql.execute(EXISTS_QUERY)).rows.length;
-console.log(`\n[correctness] nested-EXISTS rows → bun:sqlite=${bunRows}, libSQL=${libRows}`);
-if (bunRows !== libRows) console.error("⚠️  ENGINES DISAGREE — one of them is returning wrong results!");
+const tursoRows = (await tursoExists.all()).length;
+console.log(
+  `\n[correctness] nested-EXISTS rows → bun:sqlite=${bunRows}, libSQL=${libRows}, Turso=${tursoRows}`,
+);
+if (bunRows !== libRows || bunRows !== tursoRows) {
+  console.error("⚠️  ENGINES DISAGREE — one of them is returning wrong results!");
+}
 
 bunDb.close();
 libsql.close();
+await turso.close();
